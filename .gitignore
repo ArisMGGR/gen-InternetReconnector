@@ -1,13 +1,8 @@
 # Real config holds the Wi-Fi password -- never commit it, under any name.
-config.env
-*.env
-
-# Backups auto-setup.sh writes ("$CONFIG_FILE.bak") and hand-made copies
-# (.old, .orig, .save, ...). Same password inside. The negation keeps the
-# shipped template tracked and must come after the glob it overrides.
-config.env.bak
-*.env.bak
-*.env.*
+# The glob covers the config itself, the "$CONFIG_FILE.bak" auto-setup.sh
+# writes, and hand-made copies (.old, -old, _backup, " (1)", " - Copy").
+# The negation keeps the shipped template tracked and must come after it.
+*.env*
 !*.env.example
 
 # Daily logs and the run lock. Matched by name because RECONNECT_LOG_DIR can
