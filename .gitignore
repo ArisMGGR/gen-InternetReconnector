@@ -5,6 +5,14 @@
 *.env*
 !*.env.example
 
+# RECONNECT_CONFIG can give the config another name, and auto-setup.sh writes
+# a .bak beside it. The trailing globs cover hand-made copies here too. Keep
+# ".env" in the name if you use some other extension, or keep the file outside
+# the checkout.
+*.conf*
+*.cfg*
+*.bak
+
 # Daily logs and the run lock. Matched by name because RECONNECT_LOG_DIR can
 # put them anywhere. logs/.gitkeep keeps the folder and matches neither rule.
 *.log

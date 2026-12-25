@@ -80,6 +80,11 @@ are pure text processing:
   both used to reach `load_config`'s redirect and exit with no log line at all.
   The unreadable case self-skips on a filesystem that does not enforce the mode
 - the terse-`nmcli` field unescaper
+- `nmcli` output being read the same way in any locale: a non-ASCII SSID without
+  a UTF-8 one, and the scan list's `ACTIVE` column in a translated one
+- the scan-list fallback, used when no active profile reports an SSID
+- a target connection that is still activating: waited for rather than counted
+  as connected or restarted, within the one `RECONNECT_SCAN_WAIT_SECS` allowance
 - the `RECONNECT_*` environment overrides `reconnect.sh` validates, and the
   preflight order that puts `date` ahead of the config read
 - the 18-digit width rule the two scripts share, pinned on both sides.
@@ -319,8 +324,9 @@ are pure text processing:
   `case` now. The empty-crontab case with the same broken grep has the opposite
   right answer and is pinned separately — `read_crontab()` still needs grep to
   tell "no crontab yet" from a failed read, so it refuses rather than guessing
-- which `nmcli` calls a connect actually makes, including when the password form
-  is reached — the property `SECURITY.md` documents — and how the names reach
+- which `nmcli` calls a connect actually makes — turning the radio on, and the
+  rescan and the connect on `WIFI_IFACE` when it is set — including when the
+  password form is reached — the property `SECURITY.md` documents — and how the names reach
   `nmcli`. The SSID in the password form is passed with nothing in front of it:
   it carried a `--` for a while, meant as an end-of-options marker; `nmcli` has
   none there, so the `--` *was* the SSID, every real password connect failed,
@@ -445,6 +451,12 @@ are pure text processing:
   missing `flock` rather than as another run holding the lock, so neither the
   job nor `auto-setup.sh`'s verification steps aside forever; a stub `flock`
   exiting 1 is the control that the conflict still skips
+- a second saved profile for the SSID being tried when the first will not come
+  up, one per attempt; `auto-setup.sh` putting the previous `config.env` back
+  when it is stopped during its test over an installed job; and
+  `uninstall-cron.sh` reporting a line of ours with the path in double quotes as
+  still installed; and `auto-setup.sh` keeping a refused config that the
+  installed job does not read
 
 Anything that actually talks to `nmcli` is **not** covered and still has to be
 verified by hand against a real NetworkManager. If you change connect

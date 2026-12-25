@@ -117,9 +117,9 @@ You are asked for:
 
 Re-running it is safe: the current settings become the defaults, and the
 previous config.env is kept as config.env.bak, at mode 600 like the config
-itself. If the test fails while a cron job of this checkout is installed, the
-previous config.env is put back (or a new one removed), so the job keeps
-reading what it read before.
+itself. If the test fails or is interrupted while an installed cron job of this
+checkout reads that file, the previous config.env is put back (or a new one
+removed), so the job keeps reading what it read before.
 
 Environment:
   Any RECONNECT_* setting already on the installed cron line is used when the
@@ -590,6 +590,7 @@ done
 # that does not exist, say -- is a run that cannot finish, and install-cron.sh
 # would fail on the same mktemp at the end anyway. Single quotes so the path is
 # expanded when the trap runs, as install-cron.sh's own trap does it.
+# on_exit() takes the trap over once there is a config to put back.
 verify_outcome="$(mktemp)" \
     || die "could not create a temporary file (mktemp failed -- check TMPDIR); the settings test and install-cron.sh both need one. Nothing was asked for, so nothing is lost -- fix that and run this again."
 trap 'rm -f "$verify_outcome"' EXIT
@@ -1334,6 +1335,85 @@ else
     done
 fi
 
+# A refused test must also leave an installed job reading what it read before.
+# The config is written ahead of this run, and the job that is already in the
+# crontab reads that same file -- so a re-run refused here used to say "the cron
+# job was NOT installed" and "$CONFIG_FILE has been kept" while the job it had
+# not installed was already running on the refused settings. Measured with
+# stubs: a working job, then a re-run with the SSID mistyped, refused as it
+# should be -- and the job's next run logged FAIL, every interval after that,
+# with the reason going to /dev/null. With the lock held it was the untested
+# case again: "the settings were NOT tested", and the job then ran on the
+# password just typed. Writing the file only after the run passes would mean
+# testing a different path from the one the job reads, so the write stays where
+# it is and a refusal undoes it instead -- but only where a job of this
+# checkout's reads this file. With no job, or with one on another config while
+# RECONNECT_CONFIG names this one, nothing reads the file, and keeping it is what
+# lets a re-run offer the answers just given as defaults.
+#
+# A run that ends any other way after the write undoes it too, through the EXIT
+# trap: Ctrl-C during the test, which can sit silent for a couple of minutes, a
+# closed terminal, or a die() between the write and the test. Only the refusals
+# used to, so a mistyped SSID followed by Ctrl-C left the installed job on it.
+# $config_untested is 1 from just before the write until the test has passed or
+# the config has been put back.
+config_put_back=0
+config_untested=0
+
+# True when the installed job reads the config this run writes. `-ef` as well as
+# the string, so another spelling of the same file counts as that file.
+job_reads_config() {
+    local job_config
+    [ -n "$installed_line" ] || return 1
+    job_config="$(installed_value RECONNECT_CONFIG || true)"
+    [ -n "$job_config" ] || job_config="$SCRIPT_DIR/config.env"
+    [ "$job_config" = "$CONFIG_FILE" ] || [ "$job_config" -ef "$CONFIG_FILE" ]
+}
+
+put_back_config() {
+    config_untested=0
+    if ! job_reads_config; then
+        echo "$CONFIG_FILE has been kept:" >&2
+        echo "on a re-run each current value is offered as the default, so only" >&2
+        echo "the wrong one has to be retyped." >&2
+        return 0
+    fi
+    config_put_back=1
+    if [ "$had_config" -eq 1 ]; then
+        if cp -- "$CONFIG_FILE.bak" "$CONFIG_FILE" 2>/dev/null; then
+            echo "The installed cron job reads $CONFIG_FILE, so the previous config" >&2
+            echo "has been put back from $CONFIG_FILE.bak and the job carries on with" >&2
+            echo "the settings it had. A re-run offers those as the defaults, so give" >&2
+            echo "your change again." >&2
+            return 0
+        fi
+        echo "WARNING: could not put the previous config back from $CONFIG_FILE.bak." >&2
+        echo "         The installed cron job now reads the settings above, which did" >&2
+        echo "         not pass. Restore it yourself:" >&2
+        echo "           cp '$CONFIG_FILE.bak' '$CONFIG_FILE'" >&2
+        return 0
+    fi
+    if rm -f -- "$CONFIG_FILE" 2>/dev/null; then
+        echo "The installed cron job reads $CONFIG_FILE, which did not exist before" >&2
+        echo "this run, so it has been removed again and the job finds no config, as" >&2
+        echo "it did before. A re-run asks for every setting again." >&2
+        return 0
+    fi
+    echo "WARNING: could not remove $CONFIG_FILE again. The installed cron job now" >&2
+    echo "         reads the settings above, which did not pass. Remove it yourself." >&2
+    return 0
+}
+
+on_exit() {
+    rm -f "$verify_outcome"
+    if [ "$config_untested" -eq 1 ] && job_reads_config; then
+        echo >&2
+        echo "Setup stopped before the new settings had been tested." >&2
+        put_back_config
+    fi
+}
+trap on_exit EXIT
+
 # --- Write the config ---------------------------------------------------------
 echo
 if [ "$had_config" -eq 1 ]; then
@@ -1378,6 +1458,7 @@ fi
 #
 # The `|| die` stays whatever the checks at the top of this script said: `-w` is
 # a prediction, and this is the write.
+config_untested=1
 : 2>/dev/null > "$CONFIG_FILE" || die "could not write $CONFIG_FILE (check the directory's owner and mode)."
 if command -v chmod >/dev/null 2>&1; then
     chmod 600 "$CONFIG_FILE" \
@@ -1476,55 +1557,6 @@ printf '  WIFI_HIDDEN   %s\n' "$hidden"
 #
 # Read with the builtin, `2>/dev/null` ahead of the `<` for the reason the
 # config write orders its redirections that way, and never fatal.
-#
-# A refusal below must also leave an installed job reading what it read before.
-# The config is written ahead of this run, and the job that is already in the
-# crontab reads that same file -- so a re-run refused here used to say "the cron
-# job was NOT installed" and "$CONFIG_FILE has been kept" while the job it had
-# not installed was already running on the refused settings. Measured with
-# stubs: a working job, then a re-run with the SSID mistyped, refused as it
-# should be -- and the job's next run logged FAIL, every interval after that,
-# with the reason going to /dev/null. With the lock held it was the untested
-# case again: "the settings were NOT tested", and the job then ran on the
-# password just typed. Writing the file only after the run passes would mean
-# testing a different path from the one the job reads, so the write stays where
-# it is and a refusal undoes it instead -- but only where a job of this
-# checkout's is installed. With none there is nothing that reads the file, and
-# keeping it is what lets a re-run offer the answers just given as defaults.
-config_put_back=0
-put_back_config() {
-    if [ -z "$installed_line" ]; then
-        echo "$CONFIG_FILE has been kept:" >&2
-        echo "on a re-run each current value is offered as the default, so only" >&2
-        echo "the wrong one has to be retyped." >&2
-        return 0
-    fi
-    config_put_back=1
-    if [ "$had_config" -eq 1 ]; then
-        if cp -- "$CONFIG_FILE.bak" "$CONFIG_FILE" 2>/dev/null; then
-            echo "The installed cron job reads $CONFIG_FILE, so the previous config" >&2
-            echo "has been put back from $CONFIG_FILE.bak and the job carries on with" >&2
-            echo "the settings it had. A re-run offers those as the defaults, so give" >&2
-            echo "your change again." >&2
-            return 0
-        fi
-        echo "WARNING: could not put the previous config back from $CONFIG_FILE.bak." >&2
-        echo "         The installed cron job now reads the settings above, which did" >&2
-        echo "         not pass. Restore it yourself:" >&2
-        echo "           cp '$CONFIG_FILE.bak' '$CONFIG_FILE'" >&2
-        return 0
-    fi
-    if rm -f -- "$CONFIG_FILE" 2>/dev/null; then
-        echo "The installed cron job reads $CONFIG_FILE, which did not exist before" >&2
-        echo "this run, so it has been removed again and the job finds no config, as" >&2
-        echo "it did before. A re-run asks for every setting again." >&2
-        return 0
-    fi
-    echo "WARNING: could not remove $CONFIG_FILE again. The installed cron job now" >&2
-    echo "         reads the settings above, which did not pass. Remove it yourself." >&2
-    return 0
-}
-
 # The install-cron.sh command a refusal below tells the user to run by hand,
 # carrying what this run would have handed it: the interval chosen at the prompt
 # and every setting in the environment, the ones carried off the cron line
@@ -1646,6 +1678,7 @@ fi
 # RECONNECT_* settings across, vets everything that reaches the crontab, and
 # warns about nmcli being off the cron PATH -- none of which is worth
 # reimplementing here.
+config_untested=0
 echo
 echo "Settings work. Installing the cron job..."
 echo

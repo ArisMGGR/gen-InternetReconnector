@@ -618,8 +618,9 @@ command -v nmcli >/dev/null 2>&1 || die "nmcli not found. Install NetworkManager
 # from inside a command substitution rather than a stated reason.
 command -v awk >/dev/null 2>&1 || die "awk not found. Install one (e.g. 'sudo apt install gawk')."
 
-# `sleep` is checked further down, inside the reconnect path, because that is
-# the only path that uses it. See the comment there.
+# `sleep` is checked further down, at the activation wait and again inside the
+# reconnect path, because those are the only two places that use it. See the
+# comments there.
 #
 # `mkdir`, `touch`, `rm` and `id` are invoked without a preflight and
 # deliberately stay that way, because each is guarded where it is called:
@@ -649,8 +650,23 @@ command -v awk >/dev/null 2>&1 || die "awk not found. Install one (e.g. 'sudo ap
 #
 # A wrapper rather than the redirection repeated at each call site: there are
 # eleven of them, and one missed later is a leak nothing would notice.
+#
+# The locale is pinned here for the same reason, because this script reads what
+# nmcli prints and nmcli prints it for the caller's locale. Two parts matter:
+#
+#   * CHARSET=UTF-8. nmcli prints through GLib, which before 2.86 converts to
+#     the locale's charset and puts `?` for what does not fit. A cron job with
+#     no UTF-8 locale therefore read the SSID "Cafe" (with its accent) back as
+#     "Caf?", never matched WIFI_SSID, and logged FAIL -- or ran a connect --
+#     every interval on a machine that was connected. CHARSET is GLib's own
+#     override, and unlike LC_ALL=C.UTF-8 it needs no such locale installed.
+#   * LANGUAGE=C. The scan list's ACTIVE column is a translated "yes", and a
+#     connection's STATE a translated "activated".
+#
+# LC_ALL and LANG are left alone: NetworkManager's library guesses the encoding
+# of an SSID that is not UTF-8 from them.
 run_nmcli() {
-    nmcli "$@" 9>&-
+    LANGUAGE=C CHARSET=UTF-8 nmcli "$@" 9>&-
 }
 
 # --- Reading nmcli terse output ----------------------------------------------
@@ -694,15 +710,19 @@ function tfield(s, want,   i, c, n, cur) {
 # connection that was already up, which re-activates it, so the target dropped
 # briefly every interval. Reading to the end also keeps the awk from closing the
 # pipe early, for the reason install-cron.sh's classify() gives.
+#
+# Each line is the connection's state, a space, and its name. `--active` lists a
+# connection from the moment it starts activating, so being listed does not mean
+# being connected: on_target() needs the state to tell the two apart.
 active_wifi_profiles() {
-    run_nmcli -t -f NAME,TYPE,DEVICE connection show --active 2>/dev/null \
+    run_nmcli -t -f NAME,TYPE,DEVICE,STATE connection show --active 2>/dev/null \
         | WANT_IFACE="$WIFI_IFACE" awk "$AWK_TERSE"'
             BEGIN { iface = ENVIRON["WANT_IFACE"] }
             {
                 type = tfield($0, 2)
                 if (type != "802-11-wireless" && type != "wifi") next
                 if (iface != "" && tfield($0, 3) != iface) next
-                print tfield($0, 1)
+                print tfield($0, 4) " " tfield($0, 1)
             }'
 }
 
@@ -759,15 +779,26 @@ scanned_active_ssids() {
 # target SSID. The scan list is consulted only when no active profile reported
 # an SSID at all -- none is up, or nmcli is too old to say -- which is the case
 # the fallback has always been for.
+#
+# Returns 2 when the target is not connected but is on its way: NetworkManager
+# is still activating it. That used to count as connected, so a run landing in
+# the middle of an activation logged "Wifi Good" even if it then failed.
 on_target() {
-    local profile ssid resolved=0
-    while IFS= read -r profile; do
+    local line state profile ssid resolved=0 pending=0
+    while IFS= read -r line; do
+        state="${line%% *}"
+        profile="${line#* }"
         [ -n "$profile" ] || continue
         ssid="$(profile_ssid "$profile" || true)"
         [ -n "$ssid" ] || continue
         resolved=1
-        [ "$ssid" != "$WIFI_SSID" ] || return 0
+        [ "$ssid" = "$WIFI_SSID" ] || continue
+        case "$state" in
+            activated) return 0 ;;
+            activating) pending=1 ;;
+        esac
     done < <(active_wifi_profiles || true)
+    [ "$pending" -eq 0 ] || return 2
     [ "$resolved" -eq 0 ] || return 1
     while IFS= read -r ssid; do
         [ "$ssid" != "$WIFI_SSID" ] || return 0
@@ -775,33 +806,53 @@ on_target() {
     return 1
 }
 
-if on_target; then
+# A target that is still activating is given time to settle rather than brought
+# up again at once: `connection up` on it would restart an attempt that may be
+# about to succeed. The wait shares SCAN_WAIT_SECS with the scan wait below, one
+# count for both, so a run's worst case stays the figure install-cron.sh works
+# out from that setting. `sleep` is checked here for the reason given below, and
+# only where this wait is going to use it.
+waited=0
+target_status=0
+on_target || target_status=$?
+if [ "$target_status" -eq 2 ] && [ "$SCAN_WAIT_SECS" -gt 0 ]; then
+    command -v sleep >/dev/null 2>&1 || die "sleep not found. Install coreutils."
+fi
+while [ "$target_status" -eq 2 ] && [ "$waited" -lt "$SCAN_WAIT_SECS" ]; do
+    sleep 1
+    waited=$((waited + 1))
+    target_status=0
+    on_target || target_status=$?
+done
+
+if [ "$target_status" -eq 0 ]; then
     # Already on the target network -- nothing to do.
     status "Wifi Good"
     exit 0
 fi
 
 # --- Reconnect ---------------------------------------------------------------
-# `sleep` paces the scan wait and the gap between connect attempts, and its
-# absence *aborts* the run: the scan-wait loop dies under `set -e` from a bare
-# "command not found" -- after the lock has been taken and before any status line
-# has been written. That is the silent exit every other check here exists to
-# prevent, and it would break the one thing reading a day's log relies on: that
-# each run appends exactly one line.
+# `sleep` paces the scan wait and the gap between connect attempts (and the
+# activation wait above, which checks for it itself), and its absence *aborts*
+# the run: the scan-wait loop dies under `set -e` from a bare "command not
+# found" -- after the lock has been taken and before any status line has been
+# written. That is the silent exit every other check here exists to prevent, and
+# it would break the one thing reading a day's log relies on: that each run
+# appends exactly one line.
 #
-# It sits here rather than with the nmcli and awk checks above because only this
-# path uses it. Up there it fired on every run, including the already-connected
-# one that exits a few lines above without ever calling sleep -- so a machine
-# that was correctly on the target network logged FAIL and exited 1 instead of
-# logging "Wifi Good" and exiting 0. That is the steady-state path and the one a
-# monitoring check keys off, and it was being refused over a command it does not
-# run. The same rule install-cron.sh applies to its install-only preflights and
-# uninstall-cron.sh to its crontab-only ones.
+# It sits here rather than with the nmcli and awk checks above because a run
+# that is already connected never uses it. Up there it fired on every run,
+# including the already-connected one that exits a few lines above without ever
+# calling sleep -- so a machine that was correctly on the target network logged
+# FAIL and exited 1 instead of logging "Wifi Good" and exiting 0. That is the
+# steady-state path and the one a monitoring check keys off, and it was being
+# refused over a command it does not run. The same rule install-cron.sh applies
+# to its install-only preflights and uninstall-cron.sh to its crontab-only ones.
 #
-# Both uses are conditional even here, so the check is too: a hidden network
-# skips the scan wait outright, RECONNECT_SCAN_WAIT_SECS=0 makes it a
-# zero-iteration loop, and RECONNECT_CONNECT_ATTEMPTS=1 leaves no gap to pace.
-# A run configured that way reaches neither call.
+# Both uses below are conditional even here, so the check is too: a hidden
+# network skips the scan wait outright, RECONNECT_SCAN_WAIT_SECS=0 makes it a
+# zero-iteration loop, and RECONNECT_CONNECT_ATTEMPTS=1 leaves no gap to pace. A
+# run configured that way reaches neither call.
 if { [ "$WIFI_HIDDEN" = no ] && [ "$SCAN_WAIT_SECS" -gt 0 ]; } \
     || [ "$CONNECT_ATTEMPTS" -gt 1 ]; then
     command -v sleep >/dev/null 2>&1 || die "sleep not found. Install coreutils."
@@ -834,9 +885,9 @@ target_visible() {
 }
 
 # A hidden network is never in the scan list, so waiting for it would just burn
-# SCAN_WAIT_SECS on every run.
+# SCAN_WAIT_SECS on every run. `waited` carries on from the activation wait
+# above, which draws on the same allowance.
 if [ "$WIFI_HIDDEN" = no ]; then
-    waited=0
     while [ "$waited" -lt "$SCAN_WAIT_SECS" ]; do
         if target_visible; then
             break
@@ -947,6 +998,17 @@ remember_error() {
     LAST_ERROR="$msg"
 }
 
+# Every other saved profile for the target SSID, one name per line. Only looked up
+# once an attempt has failed, because it costs an nmcli call per saved profile.
+other_profiles_for_ssid() {
+    local name ssid
+    while IFS= read -r name; do
+        [ -n "$name" ] && [ "$name" != "$SAVED_PROFILE" ] || continue
+        ssid="$(profile_ssid "$name" || true)"
+        [ "$ssid" != "$WIFI_SSID" ] || printf '%s\n' "$name"
+    done < <(wifi_profile_names)
+}
+
 # Try the saved profile first and only fall back to the password form if it is
 # missing or fails, so the password stays off the command line whenever the
 # saved profile can do the job.
@@ -978,12 +1040,19 @@ connect() {
 # over. The set of saved profiles cannot change between attempts in any way that
 # matters here: the only thing that would create one is a connect that succeeded,
 # and a successful connect leaves the loop.
+#
+# This is the first profile for the SSID. There can be more ("MyNet" with an old
+# password beside a working "MyNet 1"), and every attempt used to go to this one,
+# so such a machine logged FAIL while a profile that worked sat unused. Each retry
+# moves on to the next instead. One profile per attempt, not all of them, keeps a
+# run inside the worst case install-cron.sh works out.
 SAVED_PROFILE="$(saved_profile_for_ssid || true)"
 
 # Try to connect a few times: even once the SSID is visible, a single attempt
 # can fail transiently (association timeout, authentication handshake races).
 # Only after every attempt fails do we record FAIL.
 attempt=1
+profiles=("$SAVED_PROFILE")
 while [ "$attempt" -le "$CONNECT_ATTEMPTS" ]; do
     if connect; then
         status "Wifi Reconnected"
@@ -991,6 +1060,14 @@ while [ "$attempt" -le "$CONNECT_ATTEMPTS" ]; do
     fi
     if [ "$attempt" -lt "$CONNECT_ATTEMPTS" ]; then
         sleep 2
+        if [ -n "$SAVED_PROFILE" ]; then
+            if [ "$attempt" -eq 1 ]; then
+                while IFS= read -r profile; do
+                    profiles+=("$profile")
+                done < <(other_profiles_for_ssid)
+            fi
+            SAVED_PROFILE="${profiles[$((attempt % ${#profiles[@]}))]}"
+        fi
     fi
     attempt=$((attempt + 1))
 done

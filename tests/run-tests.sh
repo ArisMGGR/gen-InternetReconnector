@@ -18,6 +18,11 @@
 #   * the config file itself being unreadable or not a regular file, both of
 #     which used to reach load_config's redirect and exit with no log line at all
 #   * the terse-nmcli field unescaper (SSIDs containing ':' and '\')
+#   * what nmcli prints being read the same way in any locale: a non-ASCII SSID
+#     without a UTF-8 one, and the scan list's ACTIVE column in a translated one
+#   * the scan-list fallback, used when no active profile reports an SSID
+#   * a target connection that is still activating: waited for rather than counted
+#     as connected or restarted, within the one RECONNECT_SCAN_WAIT_SECS allowance
 #   * the RECONNECT_* environment overrides reconnect.sh validates, and the
 #     preflight order that puts `date` ahead of the config read
 #   * the 18-digit width rule the two scripts share, pinned on both sides:
@@ -254,8 +259,9 @@
 #     first key came back mangled and no default was offered for it; the
 #     fixture presses Enter at every prompt, so the default is the only thing
 #     that can carry the run
-#   * which nmcli calls a connect makes, including when the password form is
-#     reached -- the property SECURITY.md documents -- and how names reach
+#   * which nmcli calls a connect makes -- turning the radio on, and the rescan
+#     and the connect on WIFI_IFACE when it is set -- including when the password
+#     form is reached -- the property SECURITY.md documents -- and how names reach
 #     nmcli. The SSID in the password form is passed with nothing in front of
 #     it: it carried a `--` for a while, meant as an end-of-options marker;
 #     nmcli has none there, so `--` *was* the SSID and every real password
@@ -366,6 +372,11 @@
 #     interface, which Enter (keep) could not, at both interface prompts
 #   * install-cron.sh noting a log directory the job could never create or
 #     write, and an unwritable day file, as it notes an unusable config
+#   * a second saved profile for the SSID tried when the first will not come up;
+#     auto-setup.sh putting the previous config back when it is stopped during its
+#     test over an installed job; and uninstall-cron.sh reporting a line of ours
+#     with the path in double quotes as still installed
+#   * auto-setup.sh keeping a refused config the installed job does not read
 #
 # This list is checked against the `section` headings below when either changes:
 # it had fallen three sections behind, and a coverage list that quietly
@@ -426,7 +437,7 @@ MINUTES CRON_PATH IR_OUTCOME_FILE
 SCAN_WAIT ATTEMPTS NMCLI_WAIT RETENTION RACE_LOG_DIR RACE_REAL_NMCLI RACE_CHMOD_LOG
 CRONTAB_FILE CRONTAB_FAIL CRONTAB_FAIL_RC CRONTAB_FAIL_MSG CRONTAB_FAIL_SKIP
 NM_ACTIVE_PROFILE NM_PROFILES NM_DEVICES NM_SCAN NM_CONNECT_RC NM_CONNECT_MSG
-NM_ARGS_LOG NM_FD_PROBE"
+NM_ARGS_LOG NM_FD_PROBE NM_STATE_FILE"
 # A whitespace-separated list of literal variable names, so the word splitting is
 # the point; none of them can contain a space or a glob character.
 # shellcheck disable=SC2086
@@ -715,8 +726,13 @@ STUB
 #
 #   NM_ACTIVE_PROFILE  name of the currently active Wi-Fi profile ("" = none).
 #                      Several lines mean several active connections, each
-#                      "name" (on wlan0) or "name|device"; the scan-list query
-#                      only understands the single-name form
+#                      "name" (on wlan0), "name|device" or
+#                      "name|device|state", the state being "activated" when
+#                      not given; the scan-list query only understands the
+#                      single-name form
+#   NM_STATE_FILE      file of states, one per line, for a connection that gives
+#                      none: each `--active` query uses up one line, and the last
+#                      one stays
 #   NM_PROFILES        saved profiles, one "name|ssid" per line
 #   NM_DEVICES         devices, one "name|type" per line, for the `device` query
 #                      auto-setup.sh uses to offer an interface list. Unset means
@@ -748,7 +764,25 @@ if [ -n "${NM_FD_PROBE:-}" ]; then
     if : 2>/dev/null >&9; then printf 'inherited\n' >> "$NM_FD_PROBE"; fi
 fi
 
-esc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/:/\\:/g'; }
+# What nmcli does to a field on its way out, besides the terse escaping: GLib
+# before 2.86 replaces anything the output charset cannot hold with `?`. The
+# charset is CHARSET when set, else the locale's. Bytes rather than characters
+# are replaced here, which is the same thing to a comparison.
+case "${CHARSET:-${LC_ALL:-${LC_CTYPE:-${LANG:-C.UTF-8}}}}" in
+    *[Uu][Tt][Ff]-8* | *[Uu][Tt][Ff]8*) charset_utf8=1 ;;
+    *) charset_utf8=0 ;;
+esac
+esc() {
+    local v="$1" LC_ALL=C
+    [ "$charset_utf8" -eq 1 ] || v="${v//[$'\x80'-$'\xff']/?}"
+    printf '%s' "$v" | sed -e 's/\\/\\\\/g' -e 's/:/\\:/g'
+}
+# The ACTIVE column's "yes" and a STATE of "activated" are translated, unless
+# LANGUAGE=C says not to.
+yes=yes activated=activated
+if [ "${LANGUAGE:-}" != C ]; then
+    case "${LANG:-}" in de_*) yes=ja activated=aktiviert ;; esac
+fi
 
 # Drop a leading "-w N", which the connect calls pass.
 if [ "${1:-}" = "-w" ]; then shift 2; fi
@@ -764,14 +798,25 @@ args="${args% list ifname *}"
 profiles() { printf '%s' "${NM_PROFILES:-}"; }
 
 case "$args" in
-    "-t -f NAME,TYPE,DEVICE connection show --active")
+    "-t -f NAME,TYPE,DEVICE,STATE connection show --active")
+        now=activated
+        if [ -n "${NM_STATE_FILE:-}" ]; then
+            mapfile -t states < "$NM_STATE_FILE"
+            now="${states[0]}"
+            [ "${#states[@]}" -lt 2 ] \
+                || printf '%s\n' "${states[@]:1}" > "$NM_STATE_FILE"
+        fi
         while IFS= read -r line; do
             [ -n "$line" ] || continue
+            dev=wlan0 state="$now"
+            case "$line" in
+                *'|'*'|'*) state="${line##*|}"; line="${line%|*}" ;;
+            esac
             case "$line" in
                 *'|'*) dev="${line#*|}"; line="${line%%|*}" ;;
-                *) dev=wlan0 ;;
             esac
-            printf '%s:802-11-wireless:%s\n' "$(esc "$line")" "$dev"
+            [ "$state" != activated ] || state="$activated"
+            printf '%s:802-11-wireless:%s:%s\n' "$(esc "$line")" "$dev" "$state"
         done <<< "${NM_ACTIVE_PROFILE:-}"
         ;;
     "-t -f 802-11-wireless.ssid connection show id "*)
@@ -813,7 +858,7 @@ case "$args" in
         while IFS= read -r ssid; do
             [ -n "$ssid" ] || continue
             if [ "$ssid" = "${NM_ACTIVE_PROFILE:-}" ]; then
-                printf 'yes:%s\n' "$(esc "$ssid")"
+                printf '%s:%s\n' "$yes" "$(esc "$ssid")"
             else
                 printf 'no:%s\n' "$(esc "$ssid")"
             fi
@@ -1263,6 +1308,38 @@ assert_eq "a renamed profile is matched on its SSID" "Wifi Reconnected" "$RC_LOG
 assert_contains "the renamed profile is used" "connection up id MyNet 1" "$(cat "$d/nmcli-args")"
 assert_not_contains "the password is still kept off the arguments" "hunter2" "$(cat "$d/nmcli-args")"
 
+# Two saved profiles for the target SSID, the first of which will not come up.
+# Every attempt used to go to that one, so the run failed with a working profile
+# beside it. Each retry moves on to the next, one profile per attempt.
+two_profile_bin="$TMP/two-profile-bin"
+mkdir -p "$two_profile_bin"
+cat > "$two_profile_bin/nmcli" <<STUB
+#!/usr/bin/env bash
+case "\$*" in
+    *"connection up id MyNet") NM_CONNECT_RC=4 exec "$STUB_BIN/nmcli" "\$@" ;;
+    *) exec "$STUB_BIN/nmcli" "\$@" ;;
+esac
+STUB
+chmod +x "$two_profile_bin/nmcli"
+d="$(new_case)"; printf 'WIFI_SSID="MyNet"\n' > "$d/config.env"
+: > "$d/nmcli-args"
+NM_ACTIVE_PROFILE="" NM_PROFILES=$'Home|HomeNet\nMyNet|MyNet\nMyNet 1|MyNet' NM_SCAN="MyNet" \
+    PATH="$two_profile_bin:$PATH" ATTEMPTS=2 NM_ARGS_LOG="$d/nmcli-args" run_reconnect "$d"
+assert_eq "a second saved profile for the SSID is tried when the first fails" \
+    "Wifi Reconnected" "$RC_LOG"
+assert_eq "one profile per attempt, and never another network's" \
+    $'-w 1 connection up id MyNet\n-w 1 connection up id MyNet 1' \
+    "$(grep 'connection up' "$d/nmcli-args")"
+
+# With more attempts than profiles the first gets another turn.
+d="$(new_case)"; printf 'WIFI_SSID="MyNet"\n' > "$d/config.env"
+: > "$d/nmcli-args"
+NM_ACTIVE_PROFILE="" NM_PROFILES=$'MyNet|MyNet\nMyNet 1|MyNet' NM_SCAN="MyNet" \
+    NM_CONNECT_RC=4 ATTEMPTS=3 NM_ARGS_LOG="$d/nmcli-args" run_reconnect "$d"
+assert_eq "and the attempts go round the profiles" \
+    $'-w 1 connection up id MyNet\n-w 1 connection up id MyNet 1\n-w 1 connection up id MyNet' \
+    "$(grep 'connection up' "$d/nmcli-args")"
+
 # No saved profile: the password form is the documented fallback.
 d="$(new_case)"
 printf 'WIFI_SSID="MyNet"\nWIFI_PASSWORD="hunter2"\n' > "$d/config.env"
@@ -1392,6 +1469,15 @@ assert_contains "WIFI_IFACE scopes the active-SSID scan lookup" \
     "-t -f ACTIVE,SSID dev wifi list ifname wlan9" "$(cat "$d/nmcli-args")"
 assert_contains "WIFI_IFACE scopes the target-visible scan lookup" \
     "-t -f SSID dev wifi list ifname wlan9" "$(cat "$d/nmcli-args")"
+# The other calls of the same run. Each could be dropped, or lose its interface,
+# with the whole suite green: the stub answers them the same either way, so only
+# the argument log shows it.
+assert_contains "a reconnect makes sure the radio is on" \
+    "radio wifi on" "$(cat "$d/nmcli-args")"
+assert_contains "WIFI_IFACE scopes the rescan" \
+    "dev wifi rescan ifname wlan9" "$(cat "$d/nmcli-args")"
+assert_contains "WIFI_IFACE scopes bringing the saved profile up" \
+    "connection up id MyNet ifname wlan9" "$(cat "$d/nmcli-args")"
 
 # Two Wi-Fi connections up at once, with WIFI_IFACE left empty -- the README's
 # default. Only the first active profile used to be read, so a target listed
@@ -1424,6 +1510,78 @@ NM_ACTIVE_PROFILE=$'Other|wlan1\nMyNet|wlan0' NM_PROFILES=$'Other|OtherNet\nMyNe
     NM_SCAN=$'OtherNet\nMyNet' run_reconnect "$d"
 assert_eq "and a pinned interface still ignores the target on another device" \
     "Wifi Reconnected" "$RC_LOG"
+
+# The scan-list fallback: a profile is active but its SSID cannot be looked up,
+# as on an nmcli too old to report it. Nothing used to assert that a match
+# there counts, so the fallback could stop matching with the suite green.
+d="$(new_case)"; printf 'WIFI_SSID="MyNet"\n' > "$d/config.env"
+NM_ACTIVE_PROFILE="MyNet" NM_PROFILES="" NM_SCAN=$'Other\nMyNet' run_reconnect "$d"
+assert_eq "the scan list settles it when no profile reports an SSID" \
+    "Wifi Good" "$RC_LOG"
+NM_ACTIVE_PROFILE="Other" NM_PROFILES="" NM_SCAN=$'Other\nMyNet' NM_CONNECT_RC=1 \
+    run_reconnect "$d"
+assert_eq "and a target merely visible in it is not taken as connected" \
+    "FAIL" "$RC_LOG"
+
+# The caller's locale must not change what the script reads. Under a locale with
+# no UTF-8 charset (cron often has none) nmcli printed "Caf?" for an accented
+# SSID, so a connected machine logged FAIL every interval; under a translated
+# one the scan list's "yes" is another word and the fallback never matched. The
+# stub reproduces both, and LC_ALL is emptied because it would override LANG.
+d="$(new_case)"; printf 'WIFI_SSID="Caf\xc3\xa9"\n' > "$d/config.env"
+LC_ALL='' LC_CTYPE='' LANG=C LANGUAGE='' NM_ACTIVE_PROFILE=$'Caf\xc3\xa9' \
+    NM_PROFILES=$'Caf\xc3\xa9|Caf\xc3\xa9' run_reconnect "$d"
+assert_eq "a non-ASCII SSID is recognised without a UTF-8 locale" \
+    "Wifi Good" "$RC_LOG"
+d="$(new_case)"; printf 'WIFI_SSID="MyNet"\n' > "$d/config.env"
+LC_ALL='' LC_CTYPE='' LANG=de_DE.UTF-8 LANGUAGE='' NM_ACTIVE_PROFILE="MyNet" \
+    NM_PROFILES="" NM_SCAN="MyNet" run_reconnect "$d"
+assert_eq "a translated nmcli does not hide the scan list's active network" \
+    "Wifi Good" "$RC_LOG"
+LC_ALL='' LC_CTYPE='' LANG=de_DE.UTF-8 LANGUAGE='' NM_ACTIVE_PROFILE="MyNet" \
+    NM_PROFILES="MyNet|MyNet" run_reconnect "$d"
+assert_eq "nor the state of the active connection" "Wifi Good" "$RC_LOG"
+
+# `connection show --active` lists a connection from the moment it starts
+# activating, and that used to count as connected: "Wifi Good" for an attempt
+# that could still fail. It is waited for now, inside the scan-wait allowance.
+d="$(new_case)"; printf 'WIFI_SSID="MyNet"\n' > "$d/config.env"
+printf '%s\n' activating activating activated > "$d/states"
+NM_ACTIVE_PROFILE="MyNet" NM_PROFILES="MyNet|MyNet" NM_STATE_FILE="$d/states" \
+    NM_ARGS_LOG="$d/args" SCAN_WAIT=10 run_reconnect "$d"
+assert_eq "a target that finishes activating is Wifi Good" "Wifi Good" "$RC_LOG"
+assert_eq "and it was looked at until it had, no longer" \
+    "3" "$(grep -c -- '--active' "$d/args")"
+assert_not_contains "and the activation was not restarted" \
+    "connection up" "$(cat "$d/args")"
+
+# One that never settles is reconnected as usual. The wait spends the scan
+# allowance, so the scan list is not then polled for a second helping: that
+# would take a run past the worst case install-cron.sh warns about.
+d="$(new_case)"; printf 'WIFI_SSID="MyNet"\n' > "$d/config.env"
+NM_ACTIVE_PROFILE="MyNet|wlan0|activating" NM_PROFILES="MyNet|MyNet" NM_SCAN="" \
+    NM_ARGS_LOG="$d/args" SCAN_WAIT=1 run_reconnect "$d"
+assert_eq "a target stuck activating is reconnected" "Wifi Reconnected" "$RC_LOG"
+assert_not_contains "and the two waits share one allowance" \
+    "-f SSID dev wifi" "$(cat "$d/args")"
+
+d="$(new_case)"; printf 'WIFI_SSID="MyNet"\n' > "$d/config.env"
+NM_ACTIVE_PROFILE="MyNet|wlan0|activating" NM_PROFILES="MyNet|MyNet" \
+    NM_CONNECT_RC=1 run_reconnect "$d"
+assert_eq "and with no wait allowed it is not taken as connected either" \
+    "FAIL" "$RC_LOG"
+
+d="$(new_case)"; printf 'WIFI_SSID="MyNet"\n' > "$d/config.env"
+NM_ACTIVE_PROFILE="MyNet|wlan0|deactivating" NM_PROFILES="MyNet|MyNet" \
+    NM_ARGS_LOG="$d/args" SCAN_WAIT=5 NM_SCAN="MyNet" run_reconnect "$d"
+assert_eq "a target going down is reconnected" "Wifi Reconnected" "$RC_LOG"
+assert_eq "and is not waited for" "1" "$(grep -c -- '--active' "$d/args")"
+
+d="$(new_case)"; printf 'WIFI_SSID="MyNet"\n' > "$d/config.env"
+NM_ACTIVE_PROFILE=$'MyNet|wlan1|activating\nMyNet 1|wlan0|activated' \
+    NM_PROFILES=$'MyNet|MyNet\nMyNet 1|MyNet' NM_CONNECT_RC=1 run_reconnect "$d"
+assert_eq "one adapter up on the target is enough while another activates" \
+    "Wifi Good" "$RC_LOG"
 
 # =============================================================================
 section "environment override validation"
@@ -1684,6 +1842,18 @@ else
         RECONNECT_SCAN_WAIT_SECS=5 RECONNECT_CONNECT_ATTEMPTS=1 \
         PATH="$nosleep" "$real_bash" "$RECONNECT" 2>&1)"
     assert_contains "a run that reaches the scan wait still refuses without sleep" \
+        "sleep not found" "$nosleep_out"
+
+    # The wait for a connection still activating is a third use, reached before
+    # that check, so it has one of its own. Hidden with one attempt, so that the
+    # other two are out of reach and cannot be what refused.
+    d="$(new_case)"
+    printf 'WIFI_SSID="MyNet"\nWIFI_HIDDEN="yes"\n' > "$d/config.env"
+    nosleep_out="$(NM_ACTIVE_PROFILE="MyNet|wlan0|activating" NM_PROFILES="MyNet|MyNet" \
+        RECONNECT_CONFIG="$d/config.env" RECONNECT_LOG_DIR="$d/logs" \
+        RECONNECT_SCAN_WAIT_SECS=5 RECONNECT_CONNECT_ATTEMPTS=1 \
+        PATH="$nosleep" "$real_bash" "$RECONNECT" 2>&1)"
+    assert_contains "and so does one that has to wait for an activation" \
         "sleep not found" "$nosleep_out"
 
     # ... and a run configured so that neither call site is reachable does not
@@ -2668,6 +2838,12 @@ assert_contains "--remove reports the double-quoted line it leaves" \
 assert_not_contains "rather than sending you to remove it from another copy" \
     "from that copy" "$CRON_OUT"
 assert_eq "and keeps it, as the only line left" "$dq_line" "$(cron_text)"
+
+# uninstall-cron.sh's own reader accepts that spelling too. Without it the
+# uninstall says "No cron job found" and exits 0 over a job that still runs.
+run_install bash "$co/manual-setup/uninstall-cron.sh"
+assert_eq "an uninstall over a double-quoted line of ours fails" "1" "$CRON_STATUS"
+assert_contains "and says the job is still installed" "is still installed" "$CRON_OUT"
 
 # The same tolerance at the other end of the line, which is a separate code path.
 # marked() has always ignored leading blanks and previous_value() is not anchored
@@ -5296,6 +5472,53 @@ assert_contains "a skipped verification over an installed job is refused as unte
 assert_eq "and the untested password does not reach the job's config" "" \
     "$(config_setting WIFI_PASSWORD)"
 assert_contains "and the run says the previous config was put back" "has been put back" "$CRON_OUT"
+
+# The job reads one config and the refused run wrote another, named by
+# RECONNECT_CONFIG. Nothing reads the new file, so it is kept as it is with no job
+# installed; it used to be deleted under a message saying the job read it.
+run_setup "$co" 'MyNte\n\n\nno\n\n' env RECONNECT_CONFIG="$d/other.env" \
+    NM_ACTIVE_PROFILE="Other" NM_PROFILES="MyNet|MyNet" \
+    NM_SCAN="MyNet" RECONNECT_SCAN_WAIT_SECS=0 RECONNECT_CONNECT_ATTEMPTS=1 bash "$co/auto-setup.sh"
+assert_eq "a refused setup of a config the job does not read exits 1" "1" "$CRON_STATUS"
+assert_exists "and keeps the answers just given" "$d/other.env"
+assert_not_contains "without saying the installed job reads that file" \
+    "The installed cron job reads" "$CRON_OUT"
+assert_eq "and the job's own config is untouched" "MyNet" "$(config_setting WIFI_SSID)"
+
+# The job's own config named by another spelling is still the job's config: with
+# job_reads_config() comparing strings alone, a refusal left the job on it.
+# Self-skips where `ln -s` does not make a real link, as the symlink block does.
+if ! ln -s "$co" "$d/co-link" 2>/dev/null || [ ! -L "$d/co-link" ]; then
+    printf '  skip symlinked-config refusal test: this system did not make a symbolic link\n'
+else
+    run_setup "$co" 'MyNte\n\n\nno\n\n' env RECONNECT_CONFIG="$d/co-link/config.env" \
+        NM_ACTIVE_PROFILE="Other" NM_PROFILES="MyNet|MyNet" \
+        NM_SCAN="MyNet" RECONNECT_SCAN_WAIT_SECS=0 RECONNECT_CONNECT_ATTEMPTS=1 bash "$co/auto-setup.sh"
+    assert_eq "a refused setup of the job's config by another spelling exits 1" "1" "$CRON_STATUS"
+    assert_eq "and still puts the job's config back" "MyNet" "$(config_setting WIFI_SSID)"
+fi
+
+# A run stopped during the verification is not refused by anything, so none of the
+# refusals put the config back: Ctrl-C after a mistyped SSID left the installed
+# job on it. The nmcli stand-in signals auto-setup.sh from inside the test, which
+# is where the wait is; TERM, because a background run may have INT ignored.
+interrupt_bin="$TMP/interrupt-bin"
+mkdir -p "$interrupt_bin"
+cat > "$interrupt_bin/nmcli" <<STUB
+#!/usr/bin/env bash
+case "\$*" in *"dev wifi connect"*) kill -TERM "\$SETUP_PID"; exit 1 ;; esac
+exec "$STUB_BIN/nmcli" "\$@"
+STUB
+chmod +x "$interrupt_bin/nmcli"
+# The $$ and $1 are for that inner shell.
+# shellcheck disable=SC2016
+run_setup "$co" 'MyNte\nwrongpass\n\nno\n\n' env PATH="$interrupt_bin:$PATH" \
+    NM_ACTIVE_PROFILE="Other" NM_PROFILES="MyNet|MyNet" NM_SCAN="MyNet" \
+    RECONNECT_SCAN_WAIT_SECS=0 RECONNECT_CONNECT_ATTEMPTS=1 \
+    bash -c 'export SETUP_PID=$$; exec bash "$1"' _ "$co/auto-setup.sh"
+assert_eq "a setup stopped during its test ends by the signal" "143" "$CRON_STATUS"
+assert_eq "and the installed job's config is put back" "MyNet" "$(config_setting WIFI_SSID)"
+assert_contains "and the run says why" "before the new settings had been tested" "$CRON_OUT"
 
 # A flock that cannot lock at all (exit 71, ENOLCK) is not "another run", so the
 # verification must run and pass rather than being refused as untested on every

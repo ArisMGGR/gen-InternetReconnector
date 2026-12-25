@@ -51,9 +51,9 @@ them from the checkout root as shown below. `reconnect.sh`, `auto-setup.sh`,
 - `awk`, `grep`, and coreutils for `date`, `sleep` and `mktemp` — all standard
   on a desktop install, but worth naming if you are running this in a minimal
   container. `reconnect.sh` refuses to start without `date`, `awk` or `nmcli`,
-  and says which one is missing. `sleep` is only needed on a run that actually
-  reconnects — it paces the scan wait and the gap between retries — so a run
-  that finds you already connected does not ask for it. The test suite
+  and says which one is missing. `sleep` is only needed on a run that has to
+  wait — for a connection still being made, for the scan, or between retries —
+  so a run that finds you already connected does not ask for it. The test suite
   additionally needs `sed`.
 - GNU `date` specifically, for log pruning only; everything else works without
   it (see [Limitations](#limitations))
@@ -94,8 +94,10 @@ A re-run over a job that is already installed is refused the same way, and
 because that job reads the same `config.env`, a refusal also undoes the write:
 the previous `config.env` is put back from `config.env.bak` (or a new one is
 removed again), so the installed job keeps the settings it had rather than
-starting to log `FAIL` on the ones just refused. With no job installed the new
-`config.env` is kept, and a re-run offers its values as the defaults.
+starting to log `FAIL` on the ones just refused. Stopping the script during the
+test (Ctrl-C) undoes it too. With no job installed, or one that reads a
+different config, the new file is kept, and a re-run offers its values as the
+defaults.
 
 Re-run it any time to change a setting: each current value is offered as the
 default (Enter keeps it; type `-` at the password or interface prompt to clear
@@ -263,7 +265,7 @@ RECONNECT_SCAN_WAIT_SECS=5 RECONNECT_CONNECT_ATTEMPTS=2 ./manual-setup/install-c
 | ------------------------------ | -------------- | ------------------------------------------------------------------ |
 | `RECONNECT_CONFIG`             | `<script dir>/config.env` | Path to the config file to read.                        |
 | `RECONNECT_LOG_DIR`            | `<script dir>/logs`       | Directory the daily log files are written to.           |
-| `RECONNECT_SCAN_WAIT_SECS`     | `15`           | How long to wait for the target SSID to appear after a rescan.     |
+| `RECONNECT_SCAN_WAIT_SECS`     | `15`           | How long to wait, in total, for a connection already in progress to finish and for the target SSID to appear after a rescan. |
 | `RECONNECT_CONNECT_ATTEMPTS`   | `3`            | How many times to attempt the connect before recording `FAIL`.     |
 | `RECONNECT_NMCLI_WAIT_SECS`    | `20`           | Timeout applied to each individual `nmcli` connect call.           |
 | `RECONNECT_LOG_RETENTION_DAYS` | `90`           | Delete daily logs older than this many days. `0` keeps them all.   |
